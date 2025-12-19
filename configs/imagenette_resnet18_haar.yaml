@@ -1,0 +1,49 @@
+experiment:
+  seed: 42
+  device: auto
+  cuda_visible_devices: "0"
+
+data:
+  name: imagenette
+  root: ./data
+  train_root: ./data/imagenette2-320/train
+  test_root: ./data/imagenette2-320/val
+  img_size: 224
+  batch_size: 64
+  num_workers: 24
+  image_format: ppm
+  jpeg_quality: 95
+  simulate_save_load: false
+  target_class: 0
+  marked_ratio: 0
+  beta: 2.25
+  pca_sample_images: 1000
+
+model:
+  name: resnet18
+  num_classes: 10
+
+pca:
+  save_path: ./artifacts
+  wavelet: haar
+  level: 2
+  tail_dim: [0, 16] # 使用协方差特征值从 rank 0 到 31 的尾部子空间
+  decomp: wpd
+  top_energy_nodes: 1
+  exclude_lowpass_nodes: true
+  wpd_mode: symmetric  # 默认 symmetric；如 wavelet=db4 建议设为 periodization
+  freq_repr: wpd
+
+train:
+  epochs: 80
+  optimizer: sgd
+  lr: 0.05
+  weight_decay: 0.0005
+  momentum: 0.9
+  scheduler: cosine
+  eta_min: 0.0001
+  amp: ture
+
+log:
+  ckpt_dir: ./checkpoints
+  log_dir: ./logs

@@ -1,0 +1,28 @@
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtualenv / env files
+.venv/
+venv/
+env/
+.env
+
+# Data / outputs
+data/
+artifacts/
+experiments/
+checkpoints/
+logs/
+artifacts/
+# Large model / cache
+**/*.pth
+**/*.pt
+

@@ -1,0 +1,48 @@
+experiment:
+  seed: 42
+  device: auto
+  cuda_visible_devices: "0"
+
+data:
+  name: cifar10
+  root: ./data
+  img_size: 32
+  batch_size: 128
+  num_workers: 24
+  image_format: uint8
+  simulate_save_load: false
+  target_class: 0
+  marked_ratio: 0.05
+  beta: 0.2
+  pca_sample_images: 5000
+
+model:
+  name: resnet18
+  num_classes: 10
+
+pca:
+  save_path: ./artifacts
+  # tail_dim: 在非目标类协方差尾部子空间维度（支持区间）
+  tail_dim: [0, 4]
+  wavelet: db4
+  level: 1 
+  decomp: wpd
+  top_energy_nodes: 1
+  exclude_lowpass_nodes: true
+  wpd_mode: periodization   #periodization、symmetric
+  freq_repr: wpd
+
+train:
+  epochs: 200
+  optimizer: sgd
+  lr: 0.1
+  weight_decay: 0.0005
+  momentum: 0.9
+  scheduler: multistep
+  milestones: [100, 150]
+  gamma: 0.1
+  amp: false
+
+log:
+  ckpt_dir: ./checkpoints
+  log_dir: ./logs

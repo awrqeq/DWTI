@@ -1,0 +1,358 @@
+from __future__ import annotations
+
+import os
+from typing import Tuple, Iterable, Optional
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.optim.lr_scheduler import LRScheduler
+from tqdm.auto import tqdm
+
+
+def create_optimizer(
+    params,
+    name: str,
+    lr: float,
+    weight_decay: float,
+    momentum: float = 0.9,
+) -> optim.Optimizer:
+    """
+    根据名称创建优化器，支持:
+      - "adam"
+      - "sgd"
+    其它名称会抛出异常。
+    """
+    name = name.lower()
+    lr = float(lr)
+    weight_decay = float(weight_decay)
+    momentum = float(momentum)
+
+    if name == "adam":
+        return optim.Adam(params, lr=lr, weight_decay=weight_decay)
+    if name == "sgd":
+        return optim.SGD(
+            params,
+            lr=lr,
+            weight_decay=weight_decay,
+            momentum=momentum,
+            nesterov=True,
+        )
+
+    raise ValueError(f"Unsupported optimizer: {name}")
+
+
+@torch.no_grad()
+def evaluate_marked_target_rate(
+    model: torch.nn.Module,
+    loader: Iterable,
+    target_class: int,
+    device: torch.device,
+) -> Tuple[float, int, int]:
+    """
+    评估“后门样本”被预测为目标类别的比例（ASR）。
+    """
+    model.eval()
+    total = 0
+    count_target = 0
+    if loader is None:
+        return 0.0, 0, 0
+    for images, _ in loader:
+        images = images.to(device, non_blocking=True)
+        outputs = model(images)
+        preds = outputs.argmax(dim=1)
+        total += preds.size(0)
+        count_target += (preds == target_class).sum().item()
+    rate = count_target / total if total > 0 else 0.0
+    return rate, count_target, total
+
+
+@torch.no_grad()
+def evaluate(
+    model: torch.nn.Module,
+    loader: Iterable,
+    device: torch.device,
+) -> Tuple[float, float]:
+    """
+    在给定数据集上评估平均 loss 与 accuracy。
+    """
+    model.eval()
+    total_loss = 0.0
+    total_correct = 0
+    total_examples = 0
+    criterion = nn.CrossEntropyLoss()
+
+    for images, labels in loader:
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+
+        total_loss += loss.item() * labels.size(0)
+        total_correct += (outputs.argmax(dim=1) == labels).sum().item()
+        total_examples += labels.size(0)
+
+    avg_loss = total_loss / max(total_examples, 1)
+    avg_acc = total_correct / max(total_examples, 1)
+    return avg_loss, avg_acc
+
+
+def _standard_train_epoch(
+    model: torch.nn.Module,
+    loader: Iterable,
+    criterion: nn.Module,
+    optimizer: optim.Optimizer,
+    device: torch.device,
+    epoch: int,
+    epochs: int,
+    scaler: Optional[torch.cuda.amp.GradScaler] = None,
+) -> Tuple[float, float]:
+    """
+    标准 supervised 训练的一个 epoch。
+    使用 AMP（自动混合精度）加速。
+    """
+
+    model.train()
+    use_amp = (scaler is not None) and (device.type == "cuda")
+
+    total_loss = 0.0
+    total_correct = 0
+    total_examples = 0
+
+    pbar = tqdm(loader, desc=f"Epoch {epoch}/{epochs} [train]", leave=False)
+
+    for step, (images, labels) in enumerate(pbar, start=1):
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        if use_amp:
+            with torch.cuda.amp.autocast():
+                outputs = model(images)
+                loss = criterion(outputs, labels)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            outputs = model(images)
+            loss = criterion(outputs, labels)
+            loss.backward()
+            optimizer.step()
+
+        batch_size = labels.size(0)
+        total_loss += loss.item() * batch_size
+        total_correct += (outputs.argmax(dim=1) == labels).sum().item()
+        total_examples += batch_size
+
+        if step % 20 == 0 or step == len(loader):
+            avg_loss = total_loss / total_examples
+            avg_acc = total_correct / total_examples
+            pbar.set_postfix(loss=f"{avg_loss:.4f}", acc=f"{avg_acc:.4f}")
+
+    epoch_loss = total_loss / total_examples
+    epoch_acc = total_correct / total_examples
+    return epoch_loss, epoch_acc
+
+
+class Trainer:
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        clean_train_loader,
+        clean_test_loader,
+        marked_test_loader,
+        target_class: int,
+        optimizer: optim.Optimizer,
+        device: torch.device,
+        epochs: int,
+        scheduler: Optional[LRScheduler] = None,
+        use_amp: bool = True,
+        exp_dir: str | None = None,
+        dataset_name: str | None = None,
+        model_name: str | None = None,
+    ):
+        self.model = model
+        self.clean_train_loader = clean_train_loader
+        self.clean_test_loader = clean_test_loader
+        self.marked_test_loader = marked_test_loader
+        self.target_class = target_class
+        self.optimizer = optimizer
+        self.device = device
+        self.epochs = epochs
+        self.scheduler = scheduler
+        self.use_amp = use_amp
+        self.exp_dir = exp_dir
+        self.dataset_name = dataset_name
+        self.model_name = model_name
+
+        self.criterion = nn.CrossEntropyLoss()
+        self.scaler = (
+            torch.cuda.amp.GradScaler()
+            if (self.use_amp and self.device.type == "cuda")
+            else None
+        )
+
+        self.log_f = None
+        self.log_path = None
+        if self.exp_dir is not None:
+            os.makedirs(self.exp_dir, exist_ok=True)
+            self.log_path = os.path.join(self.exp_dir, "train.log")
+            self.log_f = open(self.log_path, "a")
+
+        self.best_asr_ba = float("-inf")
+        self.best_asr100_ba = float("-inf")
+        self.best_asr_path = None
+        self.best_asr100_path = None
+        self.best_clean_acc = float("-inf")
+        self.best_clean_path = None
+        self.last_path = None
+
+    def _log(self, message: str):
+        if self.log_f is not None and (not self.log_f.closed):
+            self.log_f.write(message)
+            self.log_f.flush()
+
+    def train_and_evaluate(self):
+        for epoch in range(1, self.epochs + 1):
+            train_loss, train_acc = _standard_train_epoch(
+                model=self.model,
+                loader=self.clean_train_loader,
+                criterion=self.criterion,
+                optimizer=self.optimizer,
+                device=self.device,
+                epoch=epoch,
+                epochs=self.epochs,
+                scaler=self.scaler,
+            )
+
+            clean_loss, clean_acc = evaluate(self.model, self.clean_test_loader, self.device)
+
+            (
+                asr,
+                marked_count,
+                marked_total,
+            ) = evaluate_marked_target_rate(
+                self.model,
+                self.marked_test_loader,
+                target_class=self.target_class,
+                device=self.device,
+            )
+            asr_pct = asr * 100.0
+            ba_pct = clean_acc * 100.0
+
+            # 记录当前 epoch 实际使用的学习率（step 前）
+            current_lr = self.optimizer.param_groups[0]["lr"]
+
+            print(
+                f"Epoch {epoch}/{self.epochs} | "
+                f"lr={current_lr:.5f} | "
+                f"train_loss={train_loss:.4f}, train_acc={train_acc:.4f} | "
+                f"clean_loss={clean_loss:.4f}, BA={ba_pct:.4f}% | "
+                f"ASR={asr_pct:.4f}% ({marked_count}/{marked_total})"
+            )
+
+            if self.scheduler is not None:
+                self.scheduler.step()
+
+            self._log(
+                f"[Epoch {epoch}] BA={clean_acc:.4f}, ASR={asr:.4f}, train_acc={train_acc:.4f}\n"
+            )
+
+            if self.exp_dir is not None and self.dataset_name and self.model_name:
+                # 最佳 BA (不论 ASR) 也存一份
+                if clean_acc > self.best_clean_acc:
+                    self.best_clean_acc = clean_acc
+                    save_path = os.path.join(
+                        self.exp_dir, f"best_ba_BA{ba_pct:.2f}_ASR{asr_pct:.2f}.pth"
+                    )
+                    if self.best_clean_path and os.path.exists(self.best_clean_path):
+                        os.remove(self.best_clean_path)
+                    torch.save(self.model.state_dict(), save_path)
+                    self.best_clean_path = save_path
+
+                if asr >= 0.995 and clean_acc > self.best_asr_ba:
+                    self.best_asr_ba = clean_acc
+                    save_path = os.path.join(
+                        self.exp_dir, f"best_asr_ASR{asr_pct:.2f}_BA{ba_pct:.2f}.pth"
+                    )
+                    if self.best_asr_path and os.path.exists(self.best_asr_path):
+                        os.remove(self.best_asr_path)
+                    torch.save(self.model.state_dict(), save_path)
+                    self.best_asr_path = save_path
+
+                if asr == 1.0 and clean_acc > self.best_asr100_ba:
+                    self.best_asr100_ba = clean_acc
+                    save_path = os.path.join(
+                        self.exp_dir, f"best_100asr_ASR{asr_pct:.2f}_BA{ba_pct:.2f}.pth"
+                    )
+                    if self.best_asr100_path and os.path.exists(self.best_asr100_path):
+                        os.remove(self.best_asr100_path)
+                    torch.save(self.model.state_dict(), save_path)
+                    self.best_asr100_path = save_path
+
+                # 每个 epoch 保存最后权重，方便不中断丢失
+                last_path = os.path.join(self.exp_dir, "last.pth")
+                torch.save(self.model.state_dict(), last_path)
+                self.last_path = last_path
+
+        # 训练循环结束后再写总结并关闭日志文件
+        if self.log_f is not None and not self.log_f.closed:
+            summary_lines = ["\n===== Best Model Summary =====\n"]
+            if self.best_asr_ba > float("-inf") and self.best_asr_path is not None:
+                summary_lines.append(
+                    f"ASR>=99.5 best BA={self.best_asr_ba * 100:.2f}% saved at {self.best_asr_path}"
+                )
+            else:
+                summary_lines.append("No checkpoint reached ASR>=99.5%.")
+
+            if self.best_asr100_ba > float("-inf") and self.best_asr100_path is not None:
+                summary_lines.append(
+                    f"ASR=100% best BA={self.best_asr100_ba * 100:.2f}% saved at {self.best_asr100_path}"
+                )
+            else:
+                summary_lines.append("No checkpoint reached ASR=100%.")
+
+            if self.best_clean_path is not None:
+                summary_lines.append(
+                    f"Best BA (regardless of ASR)={self.best_clean_acc * 100:.2f}% saved at {self.best_clean_path}"
+                )
+            if self.last_path is not None:
+                summary_lines.append(f"Last epoch weights saved at {self.last_path}")
+
+            self.log_f.write("\n".join(summary_lines) + "\n")
+            self.log_f.close()
+
+
+def train_and_evaluate(
+    model: torch.nn.Module,
+    clean_train_loader,
+    clean_test_loader,
+    marked_test_loader,
+    target_class: int,
+    optimizer: optim.Optimizer,
+    device: torch.device,
+    epochs: int,
+    scheduler: Optional[LRScheduler] = None,
+    use_amp: bool = True,
+    exp_dir: str | None = None,
+    dataset_name: str | None = None,
+    model_name: str | None = None,
+):
+    trainer = Trainer(
+        model=model,
+        clean_train_loader=clean_train_loader,
+        clean_test_loader=clean_test_loader,
+        marked_test_loader=marked_test_loader,
+        target_class=target_class,
+        optimizer=optimizer,
+        device=device,
+        epochs=epochs,
+        scheduler=scheduler,
+        use_amp=use_amp,
+        exp_dir=exp_dir,
+        dataset_name=dataset_name,
+        model_name=model_name,
+    )
+    trainer.train_and_evaluate()

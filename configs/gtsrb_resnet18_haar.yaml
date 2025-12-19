@@ -1,0 +1,47 @@
+experiment:
+  seed: 42
+  device: auto
+  cuda_visible_devices: "1"
+
+data:
+  name: gtsrb
+  root: ./data
+  img_size: 64
+  batch_size: 128
+  num_workers: 24
+  image_format: ppm
+  simulate_save_load: false
+  target_class: 0
+  marked_ratio: 0.05
+  beta: 0.2
+  pca_sample_images: 1000
+
+model:
+  name: resnet18
+  num_classes: 43
+
+pca:
+  save_path: ./artifacts
+  wavelet: db4
+  level: 1
+  tail_dim: [0, 8]
+  decomp: wpd
+  top_energy_nodes: 1
+  exclude_lowpass_nodes: true
+  wpd_mode: periodization
+  freq_repr: wpd
+
+train:
+  epochs: 100
+  optimizer: sgd
+  lr: 0.1
+  weight_decay: 0.0005
+  momentum: 0.9
+  scheduler: multistep
+  milestones: [50, 75]
+  gamma: 0.1
+  amp: false
+
+log:
+  ckpt_dir: ./checkpoints
+  log_dir: ./logs
